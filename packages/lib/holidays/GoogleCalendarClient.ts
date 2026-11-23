@@ -1,28 +1,11 @@
-import dayjs from "@calcom/dayjs";
+/// <reference path="../../types/ical.d.ts"/>
 
+import { ErrorCode } from "@calcom/lib/errorCodes";
+import { ErrorWithCode } from "@calcom/lib/errors";
+import ICAL from "ical.js";
 import { GOOGLE_HOLIDAY_CALENDARS } from "./constants";
 
-interface GoogleCalendarEvent {
-  id: string;
-  summary: string;
-  description?: string;
-  start: {
-    date?: string;
-    dateTime?: string;
-  };
-  end: {
-    date?: string;
-    dateTime?: string;
-  };
-}
-
-interface GoogleCalendarEventsResponse {
-  items?: GoogleCalendarEvent[];
-  error?: {
-    code: number;
-    message: string;
-  };
-}
+let defaultClient: GoogleCalendarClient | null = null;
 
 export interface GoogleCalendarHoliday {
   id: string;
@@ -34,62 +17,67 @@ export interface GoogleCalendarHoliday {
 }
 
 export class GoogleCalendarClient {
-  private apiKey: string;
-
-  constructor(apiKey?: string) {
-    const key = apiKey || process.env.GOOGLE_CALENDAR_API_KEY;
-    if (!key) {
-      throw new Error("GOOGLE_CALENDAR_API_KEY environment variable is not set");
-    }
-    this.apiKey = key;
-  }
-
   async fetchHolidays(countryCode: string, year: number): Promise<GoogleCalendarHoliday[]> {
     const calendarConfig = GOOGLE_HOLIDAY_CALENDARS[countryCode];
-    if (!calendarConfig) {
-      return [];
-    }
+    if (!calendarConfig) return [];
 
+    // These calendars are public; their iCal feed avoids requiring a separate Google API key.
     const calendarId = encodeURIComponent(calendarConfig.calendarId);
-
-    const timeMin = dayjs(`${year}-01-01`).startOf("day").toISOString();
-    const timeMax = dayjs(`${year}-12-31`).endOf("day").toISOString();
-
-    const url = `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events?key=${this.apiKey}&timeMin=${timeMin}&timeMax=${timeMax}&singleEvents=true&orderBy=startTime`;
-
-    const response = await fetch(url);
-    const data: GoogleCalendarEventsResponse = await response.json();
-
-    if (data.error) {
-      console.error(`Google Calendar API error for ${countryCode}:`, data.error);
-      throw new Error(`Google Calendar API error: ${data.error.message}`);
-    }
-
-    if (!data.items) {
-      return [];
-    }
-
-    return data.items.map((event) => {
-      const dateStr = event.start.date || event.start.dateTime?.split("T")[0];
-      const date = dateStr ? dayjs(dateStr).toDate() : new Date();
-
-      return {
-        id: `${countryCode}_${event.id}`,
-        countryCode,
-        eventId: event.id,
-        name: event.summary,
-        date,
-        year,
-      };
+    const response = await fetch(`https://calendar.google.com/calendar/ical/${calendarId}/public/basic.ics`, {
+      signal: AbortSignal.timeout(10_000),
+      redirect: "error",
     });
+    if (!response.ok) {
+      throw new ErrorWithCode(ErrorCode.InternalServerError, `Holiday feed returned HTTP ${response.status}`);
+    }
+
+    const text = await response.text();
+    if (
+      text.length > 5_000_000 ||
+      !text.trim().startsWith("BEGIN:VCALENDAR") ||
+      !text.trim().endsWith("END:VCALENDAR")
+    ) {
+      throw new ErrorWithCode(ErrorCode.InternalServerError, "Invalid holiday calendar feed");
+    }
+    const calendar = new ICAL.Component(ICAL.parse(text));
+    const holidays = new Map<string, GoogleCalendarHoliday>();
+    for (const component of calendar.getAllSubcomponents("vevent")) {
+      if (component.getFirstPropertyValue("status") === "CANCELLED") continue;
+      const event = new ICAL.Event(component);
+      // Google holiday feeds contain explicit all-day occurrences, not recurrence rules.
+      if (!event.startDate?.isDate || component.hasProperty("rrule") || component.hasProperty("rdate")) {
+        throw new ErrorWithCode(ErrorCode.InternalServerError, "Unsupported holiday calendar event");
+      }
+      if (event.startDate.year !== year) continue;
+      if (!event.uid?.endsWith("@google.com") || !event.summary) {
+        throw new ErrorWithCode(
+          ErrorCode.InternalServerError,
+          "Holiday event is missing its identifier or name"
+        );
+      }
+      // Google's API event ID equals the public iCal UID without this suffix; keep saved exclusions valid.
+      const eventId = event.uid.slice(0, -"@google.com".length);
+      holidays.set(eventId, {
+        id: `${countryCode}_${eventId}`,
+        countryCode,
+        eventId,
+        name: event.summary,
+        date: new Date(Date.UTC(year, event.startDate.month - 1, event.startDate.day)),
+        year,
+      });
+    }
+    // An unavailable year must not erase an existing cache of blocked holidays.
+    if (holidays.size === 0) {
+      throw new ErrorWithCode(
+        ErrorCode.InternalServerError,
+        `Holiday feed has no entries for ${countryCode}/${year}`
+      );
+    }
+    return Array.from(holidays.values());
   }
 }
 
-let defaultClient: GoogleCalendarClient | null = null;
-
 export function getGoogleCalendarClient(): GoogleCalendarClient {
-  if (!defaultClient) {
-    defaultClient = new GoogleCalendarClient();
-  }
+  if (!defaultClient) defaultClient = new GoogleCalendarClient();
   return defaultClient;
 }
