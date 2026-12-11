@@ -1,6 +1,7 @@
 import { cloneDeep } from "lodash";
 
 import { sendRescheduledEmailsAndSMS } from "@calcom/emails/email-manager";
+import getICalUID from "@calcom/emails/lib/getICalUID";
 import type EventManager from "@calcom/features/bookings/lib/EventManager";
 import prisma from "@calcom/prisma";
 import type { AdditionalInformation, AppsStatus } from "@calcom/types/Calendar";
@@ -84,7 +85,10 @@ const moveSeatedBookingToNewTimeSlot = async (
 
   const calendarResult = results.find((result) => result.type.includes("_calendar"));
 
-  evt.iCalUID = calendarResult?.updatedEvent.iCalUID || undefined;
+  // Without a calendar result (no calendar connected, or the update failed) keep the booking's
+  // own stable UID rather than dropping it: invites need a UID to be matched by calendars.
+  evt.iCalUID =
+    calendarResult?.updatedEvent.iCalUID || getICalUID({ event: newBooking, defaultToEventUid: true });
 
   if (results.length > 0 && results.some((res) => !res.success)) {
     const error = {

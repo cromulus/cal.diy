@@ -1,6 +1,7 @@
 import { cloneDeep } from "lodash";
 
 import { sendRescheduledSeatEmailAndSMS } from "@calcom/emails/email-manager";
+import getICalUID from "@calcom/emails/lib/getICalUID";
 import { CalendarEventBuilder } from "@calcom/features/CalendarEventBuilder";
 import type EventManager from "@calcom/features/bookings/lib/EventManager";
 import { getTranslation } from "@calcom/i18n/server";
@@ -98,7 +99,12 @@ const attendeeRescheduleSeatedBooking = async (
     });
   }
 
-  const copyEvent = cloneDeep({ ...evt, iCalUID: newTimeSlotBooking.iCalUID });
+  // The attendee now belongs to the existing booking, so the invite must carry that booking's
+  // calendar UID; older bookings have none stored, so derive the stable one from its uid.
+  const copyEvent = cloneDeep({
+    ...evt,
+    iCalUID: getICalUID({ event: newTimeSlotBooking, defaultToEventUid: true }),
+  });
 
   await eventManager.updateCalendarAttendees(copyEvent, newTimeSlotBooking);
 
